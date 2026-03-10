@@ -1,65 +1,99 @@
 import os
 import sys
+import uuid
 from dotenv import load_dotenv
-from azure.ai.projects import AIProjectClient
-from azure.core.credentials import AzureKeyCredential
+from azure.ai.agents import AgentsClient
+from azure.identity import DefaultAzureCredential
 from azure.ai.agents.models import MessageRole
 
 load_dotenv()
 
 endpoint = os.environ.get("AZURE_AI_FOUNDRY_PROJECT_ENDPOINT")
-api_key = os.environ.get("AZURE_AI_FOUNDRY_API_KEY")
 agent_id = os.environ.get("AZURE_AI_FOUNDRY_AGENT_ID")
+model = os.environ.get("AZURE_AI_FOUNDRY_MODEL_DEPLOYMENT")
 
-if not endpoint or not api_key:
-    print("Error: AZURE_AI_FOUNDRY_PROJECT_ENDPOINT und AZURE_AI_FOUNDRY_API_KEY müssen in .env gesetzt sein.")
+if not endpoint:
+    print("Error: AZURE_AI_FOUNDRY_PROJECT_ENDPOINT must be set in .env.")
     sys.exit(1)
 
-if not agent_id:
-    print(" Error: AZURE_AI_FOUNDRY_AGENT_ID muss in der .env gesetzt sein.")
-    sys.exit(1)
-
-
-
-# Create Foundry project client to access foundry resources
-client = AIProjectClient(
+# Create Agents client — the agents route requires token auth (API keys are not supported)
+client = AgentsClient(
     endpoint=endpoint,
-    credential=AzureKeyCredential(api_key),
+    credential=DefaultAzureCredential(),
 )
 
-agents = client.agents
-thread = agents.threads.create()
+# If no agent ID is provided, or if it doesn't look like an SDK-created ID,
+# create a temporary agent for testing purposes.
+created_agent = None
+if not agent_id or not agent_id.startswith("asst_"):
+    if not model:
+        print("Error: AZURE_AI_FOUNDRY_MODEL_DEPLOYMENT must be set in .env "
+              "(needed to create a temporary test agent).")
+        sys.exit(1)
+    if agent_id and not agent_id.startswith("asst_"):
+        print(
+            f"   Note: Agent ID '{agent_id}' is not SDK-compatible (must start with 'asst_').")
+        print(f"   Creating a temporary agent using model '{model}' instead.")
+    else:
+        print(
+            f"   No AGENT_ID set — creating a temporary agent using model '{model}'.")
+    agent_name = f"connectivity-test-agent-{uuid.uuid4().hex[:8]}"
+    created_agent = client.create_agent(
+        model=model,
+        name=agent_name,
+        instructions="You are a helpful assistant. Keep answers brief.",
+    )
+    agent_id = created_agent.id
+    print(f"   Temp Agent-ID: {agent_id}")
 
+thread = client.threads.create()
 print(f"   Thread-ID: {thread.id}")
+print()
 
-agents.messages.create(
-    thread_id=thread.id,
-    role=MessageRole.USER,
-    content="Hello, how are you?",
-)
+try:
+    while True:
+        try:
+            user_input = input("You: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
 
-# run agent
-run = agents.runs.create_and_process(
-    thread_id=thread.id,
-    agent_id=agent_id,
-)
+        if user_input.lower() in ("exit", "quit", "q", "bye"):
+            break
 
-print(f"   Run Status: {run.status}")
+        if not user_input:
+            continue
 
-if run.status == "failed":
-    print(f"Agent-Run failed: {run.last_error}")
-    sys.exit(1)
+        client.messages.create(
+            thread_id=thread.id,
+            role=MessageRole.USER,
+            content=user_input,
+        )
 
-# print messages from agent
-messages = agents.messages.list(thread_id=thread.id)
-for msg in messages.data:
-    if msg.role == MessageRole.AGENT:
-        for block in msg.content:
-            if hasattr(block, "text"):
-                print(f"answer:\n\n{block.text.value}")
+        run = client.runs.create_and_process(
+            thread_id=thread.id,
+            agent_id=agent_id,
+        )
+
+        if run.status == "failed":
+            print(f"\n   Run failed: {run.last_error}\n")
+            continue
+
+        # print the latest agent message
+        for msg in client.messages.list(thread_id=thread.id):
+            if msg.role == MessageRole.AGENT:
+                for block in msg.content:
+                    if hasattr(block, "text"):
+                        print(f"\nAgent: {block.text.value}\n")
+                        break
                 break
-        break
 
-
-# delete thread
-agents.threads.delete(thread_id=thread.id)
+        print("   (type 'exit' to quit)")
+finally:
+    # clean up
+    print("\n   Cleaning up...")
+    client.threads.delete(thread_id=thread.id)
+    if created_agent:
+        client.delete_agent(agent_id=created_agent.id)
+        print("   (temporary agent deleted)")
+    print("   Goodbye!")
